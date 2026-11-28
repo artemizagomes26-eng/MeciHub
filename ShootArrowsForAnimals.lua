@@ -2245,6 +2245,31 @@ end
 
 
 
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local VirtualInputManager = game:GetService("VirtualInputManager")
+local PlayerGui = Player:WaitForChild("PlayerGui")
+local CoreGui = game:GetService("CoreGui")
+
+local Config = {
+  AutoShoot = false,
+  ShootDelay = 0.35,
+  ShootHold = 0.18,
+  AutoCollect = false,
+  AutoTrain = false,
+  AutoBuyBow = false,
+  AutoEvent = false,
+  EventEval = true,
+  NotifyEvent = true,
+  EventDelay = 5,
+}
+local RemoteCache = {}
+local capturedRemote = nil
+local captureActive = false
+local lastShoot, lastCollect, lastTrain, lastBow, lastEvent = 0, 0, 0, 0, 0
+local lastEvaluation = ""
+local CLICK_TOUCH_SLOT = 2
+local CODES = {"ARROWS", "UPDATE", "YOUTUBE", "TIKTOK", "DISCORD", "FAVOS", "COMMUNITY"}
+
 local Window = Speed_Library:CreateWindow({
   Title = "Meci Hub",
   Description = "Shoot Arrows For Animals",
@@ -2253,16 +2278,26 @@ local Window = Speed_Library:CreateWindow({
 })
 
 local MainTab = Window:CreateTab({Name = "Main", Icon = MECI_ICON})
+local AutoTab = Window:CreateTab({Name = "Automation", Icon = MECI_ICON})
+local EventTab = Window:CreateTab({Name = "Event", Icon = MECI_ICON})
 local StatusTab = Window:CreateTab({Name = "Status", Icon = MECI_ICON})
 
-local MainSection = MainTab:AddSection("Info", true)
-local StatusSection = StatusTab:AddSection("Status", true)
+local MainSection = MainTab:AddSection("Controls", true)
+local FarmSection = AutoTab:AddSection("Loop", true)
+local TuneSection = AutoTab:AddSection("Timing", true)
+local EventSection = EventTab:AddSection("Frostfall", true)
+local ActionSection = EventTab:AddSection("Actions", true)
+local StatusSection = StatusTab:AddSection("Info", true)
 
-MainSection:AddParagraph({Title = "Shoot Arrows For Animals", Content = "Support module loaded. Features can be added here."})
-MainSection:AddParagraph({Title = "PlaceId", Content = tostring(game.PlaceId)})
+MainSection:AddParagraph({Title = "Shoot Arrows For Animals", Content = "Hold the draw, release in PERFECT, collect animals, earn cash, upgrade bows and train Shot Power."})
+MainSection:AddParagraph({Title = "Frostfall", Content = "Until Dec 5: Blizzard every 30 min, Ice Craters give Snowflakes, one World Shot per cycle, free Aurora Frost Dragon on login."})
 
-local statusView = StatusSection:AddParagraph({Title = "Ready", Content = "Waiting for features."})
+local eventView = EventSection:AddParagraph({Title = "Frostfall", Content = "Evaluating..."})
+local evalView = EventSection:AddParagraph({Title = "Recommendation", Content = "-"})
+local snowView = EventSection:AddParagraph({Title = "Currency", Content = "Snowflakes: 0"})
+local statusView = StatusSection:AddParagraph({Title = "Ready", Content = "Waiting for actions."})
 local actionView = StatusSection:AddParagraph({Title = "Last Action", Content = "none"})
+local remoteView = StatusSection:AddParagraph({Title = "Remote", Content = "none captured"})
 
 local function status(title, body)
   pcall(function() statusView:Set({Title = title, Content = body}) end)
@@ -2272,13 +2307,458 @@ local function action(text)
   pcall(function() actionView:Set({Title = "Last Action", Content = text}) end)
 end
 
-status("Ready", "Shoot Arrows For Animals registered in Meci Hub.")
-action("Module loaded")
+local function argLabel(value)
+  if typeof(value) == "Instance" then return value.Name end
+  if value == nil then return "nil" end
+  return tostring(value)
+end
+
+local function describeArgs(...)
+  local parts = {}
+  for i, value in ipairs({...}) do parts[#parts + 1] = argLabel(value) end
+  return table.concat(parts, ", ")
+end
+
+local function rootPart()
+  local char = Player.Character
+  return char and char:FindFirstChild("HumanoidRootPart") or nil
+end
+
+local function partOf(inst)
+  if not inst then return nil end
+  if inst:IsA("BasePart") then return inst end
+  if inst:IsA("Model") then return inst.PrimaryPart or inst:FindFirstChildWhichIsA("BasePart", true) end
+  return inst:FindFirstAncestorWhichIsA("BasePart")
+end
+
+local function positionOf(inst)
+  local part = partOf(inst)
+  if part then return part.Position end
+  if inst and inst:IsA("Model") then return inst:GetPivot().Position end
+  return nil
+end
+
+local function textOf(inst)
+  if inst:IsA("TextLabel") or inst:IsA("TextButton") or inst:IsA("TextBox") then return inst.Text or "" end
+  return ""
+end
+
+local function textHasWords(inst, words)
+  local text = string.upper(textOf(inst) .. " " .. inst.Name)
+  for _, word in ipairs(words) do
+    if string.find(text, word, 1, true) then return true end
+  end
+  return false
+end
+
+local OurGui
+local function findOurGui()
+  local host = type(gethui) == "function" and gethui() or CoreGui
+  if not host then return nil end
+  for _, gui in ipairs(host:GetChildren()) do
+    if gui:IsA("ScreenGui") then
+      for _, inst in ipairs(gui:GetDescendants()) do
+        if inst:IsA("TextLabel") and string.find(tostring(inst.Text or ""), "Meci Hub", 1, true) then return gui end
+      end
+    end
+  end
+  return nil
+end
+OurGui = findOurGui()
+
+local function visible(inst)
+  if not inst then return false end
+  while inst and inst:IsA("GuiObject") do
+    if not inst.Visible or inst.AbsoluteSize.X < 1 or inst.AbsoluteSize.Y < 1 then return false end
+    inst = inst.Parent
+  end
+  return true
+end
+
+local guiCache = {}
+local guiCacheAt = 0
+local function gameGuis()
+  local now = os.clock()
+  if now - guiCacheAt < 0.2 and #guiCache > 0 then return guiCache end
+  guiCacheAt = now
+  guiCache = {}
+  local seen = {}
+  for _, gui in ipairs(PlayerGui:GetChildren()) do
+    if gui:IsA("ScreenGui") and gui ~= OurGui and not seen[gui] then
+      seen[gui] = true
+      guiCache[#guiCache + 1] = gui
+    end
+  end
+  return guiCache
+end
+
+local function findByName(words)
+  for _, gui in ipairs(gameGuis()) do
+    for _, inst in ipairs(gui:GetDescendants()) do
+      if visible(inst) and textHasWords(inst, words) then return inst end
+    end
+  end
+  return nil
+end
+
+local function findButton(words)
+  for _, gui in ipairs(gameGuis()) do
+    for _, inst in ipairs(gui:GetDescendants()) do
+      if inst:IsA("GuiButton") and visible(inst) and textHasWords(inst, words) then return inst end
+    end
+  end
+  return nil
+end
+
+local function fireSignal(button, signalName)
+  if not button then return false end
+  if type(getconnections) == "function" then
+    local ok, connections = pcall(getconnections, button[signalName])
+    if ok and type(connections) == "table" and #connections > 0 then
+      for _, connection in ipairs(connections) do pcall(function() connection:Fire() end) end
+      return true
+    end
+  end
+  if type(firesignal) == "function" then return pcall(firesignal, button[signalName]) end
+  return false
+end
+
+local function press(button)
+  if not button then return false end
+  return fireSignal(button, "Activated") or fireSignal(button, "MouseButton1Click") or (fireSignal(button, "MouseButton1Down") and fireSignal(button, "MouseButton1Up"))
+end
+
+local function clickButton(words)
+  local button = findButton(words)
+  if not button then return false end
+  return press(button)
+end
+
+local function firePrompt(prompt)
+  if not prompt then return false end
+  if prompt:IsA("ProximityPrompt") then
+    if type(fireproximityprompt) == "function" and pcall(fireproximityprompt, prompt) then return true end
+    return fireSignal(prompt, "Triggered")
+  end
+  if prompt:IsA("ClickDetector") then
+    if type(fireclickdetector) == "function" and pcall(fireclickdetector, prompt) then return true end
+    return fireSignal(prompt, "MouseClick")
+  end
+  return false
+end
+
+local function nearestPrompt(words)
+  local root = rootPart()
+  if not root then return nil, nil end
+  local best, bestDistance = nil, math.huge
+  for _, inst in ipairs(workspace:GetDescendants()) do
+    if inst:IsA("ProximityPrompt") or inst:IsA("ClickDetector") then
+      local label = string.upper((inst:IsA("ProximityPrompt") and inst.ActionText or "") .. " " .. (inst.Parent and inst.Parent.Name or ""))
+      local matched = false
+      for _, word in ipairs(words) do
+        if string.find(label, word, 1, true) then matched = true break end
+      end
+      if matched then
+        local pos = positionOf(inst.Parent)
+        if pos then
+          local distance = (root.Position - pos).Magnitude
+          if distance < bestDistance then best, bestDistance = inst, distance end
+        end
+      end
+    end
+  end
+  return best, bestDistance
+end
+
+local function parseNumber(value)
+  local text = tostring(value or "")
+  local lower = string.lower(text)
+  local numberText = text:match("[%d%.,]+") or "0"
+  if string.match(numberText, ",%d$") then numberText = numberText:gsub(",", ".") else numberText = numberText:gsub(",", "") end
+  local number = tonumber(numberText) or 0
+  if string.find(lower, "oc") then return number * 1e27 end
+  if string.find(lower, "sp") then return number * 1e24 end
+  if string.find(lower, "no") then return number * 1e21 end
+  if string.find(lower, "oc") then return number * 1e18 end
+  if string.find(lower, "q") then return number * 1e15 end
+  if string.find(lower, "t") then return number * 1e12 end
+  if string.find(lower, "b") then return number * 1e9 end
+  if string.find(lower, "m") then return number * 1e6 end
+  if string.find(lower, "k") then return number * 1e3 end
+  return number
+end
+
+local function readNumberFromGuis(words)
+  for _, gui in ipairs(gameGuis()) do
+    for _, inst in ipairs(gui:GetDescendants()) do
+      if visible(inst) and (inst:IsA("TextLabel") or inst:IsA("TextButton") or inst:IsA("TextBox")) then
+        local upper = string.upper(tostring(inst.Text or ""))
+        for _, word in ipairs(words) do
+          if string.find(upper, word, 1, true) then
+            local matched = tostring(inst.Text):match("[%d%.,]+%a*")
+            if matched then return parseNumber(matched), tostring(inst.Text) end
+          end
+        end
+      end
+    end
+  end
+  return 0, ""
+end
+
+local function virtualHold(point, hold)
+  local cam = workspace.CurrentCamera
+  if not cam then return false end
+  point = point or Vector2.new(cam.ViewportSize.X / 2, cam.ViewportSize.Y * 0.72)
+  hold = hold or Config.ShootHold
+  if UserInputService.TouchEnabled and not UserInputService.MouseEnabled then
+    local started = pcall(function() VirtualInputManager:SendTouchEvent(CLICK_TOUCH_SLOT, 0, point.X, point.Y, game) end)
+    task.wait(hold)
+    pcall(function() VirtualInputManager:SendTouchEvent(CLICK_TOUCH_SLOT, 2, point.X, point.Y, game) end)
+    return started
+  end
+  local pressed = pcall(function() VirtualInputManager:SendMouseButtonEvent(point.X, point.Y, 0, true, game, 1) end)
+  task.wait(hold)
+  pcall(function() VirtualInputManager:SendMouseButtonEvent(point.X, point.Y, 0, false, game, 1) end)
+  return pressed
+end
+
+local function findCrater()
+  local cam = workspace.CurrentCamera
+  if not cam then return nil end
+  local best, bestDepth = nil, math.huge
+  for _, inst in ipairs(workspace:GetDescendants()) do
+    if inst:IsA("BasePart") or inst:IsA("Model") then
+      local name = string.upper(inst.Name)
+      if string.find(name, "CRATER") or string.find(name, "PORTAL") or string.find(name, "ICE") then
+        local pos = positionOf(inst)
+        if pos then
+          local screen, onScreen = cam:WorldToScreenPoint(pos)
+          if onScreen and screen.Z < bestDepth then
+            bestDepth = screen.Z
+            best = {X = screen.X, Y = screen.Y, Position = pos}
+          end
+        end
+      end
+    end
+  end
+  return best
+end
+
+local function shootOnce()
+  if os.clock() - lastShoot < Config.ShootDelay then return false, "cooldown" end
+  lastShoot = os.clock()
+  local crater = findCrater()
+  if crater then
+    virtualHold(Vector2.new(crater.X, crater.Y), Config.ShootHold)
+    return true, "ice crater"
+  end
+  local button = findButton({"SHOOT", "FIRE", "DRAW", "ARROW"})
+  if button and press(button) then return true, "button" end
+  virtualHold(nil, Config.ShootHold)
+  return true, "screen"
+end
+
+local function collectOnce()
+  if os.clock() - lastCollect < 0.5 then return false, "cooldown" end
+  lastCollect = os.clock()
+  local prompt = nearestPrompt({"COLLECT", "CLAIM", "PICK", "GET", "ANIMAL", "PET"})
+  if prompt and firePrompt(prompt) then return true, "prompt" end
+  if clickButton({"COLLECT", "CLAIM"}) then return true, "button" end
+  return false, "nothing to collect"
+end
+
+local function trainOnce()
+  if os.clock() - lastTrain < 1 then return false, "cooldown" end
+  lastTrain = os.clock()
+  local prompt = nearestPrompt({"BENCH", "TRAIN", "PRESS E", "PULL", "LIFT"})
+  if prompt and firePrompt(prompt) then return true, "bench" end
+  if clickButton({"TRAIN", "START", "PULL"}) then return true, "button" end
+  return false, "no bench"
+end
+
+local function buyBowOnce()
+  if os.clock() - lastBow < 5 then return false, "cooldown" end
+  lastBow = os.clock()
+  if findButton({"BOW", "UPGRADE"}) or clickButton({"SHOP"}) then
+    if clickButton({"BUY", "PURCHASE", "UPGRADE"}) then return true, "bow" end
+  end
+  return false, "no bow"
+end
+
+local function redeemCodes()
+  local settings = findButton({"SETTINGS", "GEAR", "CODES"})
+  if settings then pcall(function() press(settings) end) end
+  task.wait(0.2)
+  local box
+  for _, gui in ipairs(gameGuis()) do
+    for _, inst in ipairs(gui:GetDescendants()) do
+      if inst:IsA("TextBox") and visible(inst) then box = inst break end
+    end
+    if box then break end
+  end
+  if not box then return false, "no code box" end
+  local count = 0
+  for _, code in ipairs(CODES) do
+    pcall(function()
+      box.Text = code
+      fireSignal(box, "FocusLost")
+    end)
+    if clickButton({"REDEEM"}) then count = count + 1 end
+    task.wait(0.15)
+  end
+  return true, tostring(count) .. " codes"
+end
+
+local function evaluateEvent()
+  local snow, snowText = readNumberFromGuis({"SNOWFLAKE"})
+  local lucky = readNumberFromGuis({"LUCKY SHOT"})
+  local world = findButton({"WORLD SHOT", "WORLD"}) ~= nil
+  local crater = findCrater() ~= nil
+  local dragon = findButton({"CLAIM", "AURORA", "FROST DRAGON"}) ~= nil or findByName({"AURORA FROST DRAGON"}) ~= nil
+  local note
+  if dragon then
+    note = "Claim Aurora Frost Dragon first: free pet, about $5.2Oc/s."
+  elseif world then
+    note = "Use World Shot now: Frostfall pets and rare Absolute Zero."
+  elseif crater then
+    note = "Blizzard active: shoot Ice Craters, set shot power until a crater is highlighted."
+  elseif snow >= 25 then
+    note = "Buy 10 Lucky Shots + Aura Egg for 25 Snowflakes."
+  elseif snow >= 15 then
+    note = "Buy Aura Egg for 15 Snowflakes."
+  elseif snow >= 8 then
+    note = "Buy 2x Cash for 30 minutes for 8 Snowflakes."
+  elseif snow >= 3 then
+    note = "Buy 3 Lucky Shots for 3 Snowflakes."
+  else
+    note = "Save Snowflakes and wait for the next 30-minute Blizzard."
+  end
+  local body = string.format("Snowflakes: %s | Lucky Shots: %s | World Shot: %s | Craters: %s", tostring(snow), tostring(lucky), world and "yes" or "no", crater and "yes" or "no")
+  if snowText ~= "" then body = body .. " | " .. snowText end
+  pcall(function() eventView:Set({Title = "Frostfall", Content = body}) end)
+  pcall(function() evalView:Set({Title = "Recommendation", Content = note}) end)
+  pcall(function() snowView:Set({Title = "Currency", Content = "Snowflakes: " .. tostring(snow)}) end)
+  if Config.NotifyEvent and note ~= lastEvaluation then
+    lastEvaluation = note
+    pcall(function()
+      Speed_Library:SetNotification({Title = "Meci Hub", Description = "Frostfall evaluation", Content = note, Time = 5})
+    end)
+  end
+  return note
+end
+
+local function eventOnce()
+  if os.clock() - lastEvent < Config.EventDelay then return false, "cooldown" end
+  lastEvent = os.clock()
+  local snow = readNumberFromGuis({"SNOWFLAKE"})
+  local did = false
+  if clickButton({"CLAIM", "AURORA", "FROST DRAGON"}) then did = true end
+  if clickButton({"WORLD SHOT"}) then did = true end
+  local crater = findCrater()
+  if crater then
+    virtualHold(Vector2.new(crater.X, crater.Y), Config.ShootHold)
+    did = true
+  end
+  if snow >= 25 and clickButton({"10 LUCKY", "AURA EGG"}) then did = true
+  elseif snow >= 15 and clickButton({"AURA EGG"}) then did = true
+  elseif snow >= 8 and clickButton({"2X CASH"}) then did = true
+  elseif snow >= 3 and clickButton({"3 LUCKY"}) then did = true end
+  return did, did and "event actions" or "no event action"
+end
+
 pcall(function()
-  Speed_Library:SetNotification({
-    Title = "Meci Hub",
-    Description = "Shoot Arrows For Animals",
-    Content = "Support module loaded.",
-    Time = 4,
-  })
+  local oldNamecall
+  local hookFunc = function(self, ...)
+    if captureActive and typeof(self) == "Instance" and (self:IsA("RemoteEvent") or self:IsA("RemoteFunction") or self:IsA("UnreliableRemoteEvent")) then
+      local method = getnamecallmethod and getnamecallmethod() or ""
+      if method == "FireServer" or method == "InvokeServer" or method == "Fire" then
+        capturedRemote = {Name = self.Name, Args = describeArgs(...)}
+        captureActive = false
+        action("Captured " .. self.Name .. "(" .. capturedRemote.Args .. ")")
+        remoteView:Set({Title = "Remote", Content = self.Name .. "(" .. capturedRemote.Args .. ")"})
+      end
+    end
+    return oldNamecall(self, ...)
+  end
+  if type(newcclosure) == "function" then hookFunc = newcclosure(hookFunc) end
+  oldNamecall = hookmetamethod(game, "__namecall", hookFunc)
+end)
+
+MainSection:AddButton({Title = "Shoot once", Content = "Fires toward a visible Ice Crater or the lane", Callback = function()
+  local done, note = shootOnce()
+  action("Shoot " .. (done and note or note))
+end})
+MainSection:AddButton({Title = "Collect once", Content = "Collects the nearest animal", Callback = function()
+  local done, note = collectOnce()
+  action("Collect " .. (done and note or note))
+end})
+MainSection:AddButton({Title = "Train once", Content = "Starts a bench press rep", Callback = function()
+  local done, note = trainOnce()
+  action("Train " .. (done and note or note))
+end})
+MainSection:AddButton({Title = "Redeem codes", Content = "ARROWS UPDATE YOUTUBE TIKTOK DISCORD FAVOS COMMUNITY", Callback = function()
+  local done, note = redeemCodes()
+  action("Codes " .. (done and note or note))
+end})
+MainSection:AddButton({Title = "Evaluate event", Content = "Shows the best Frostfall action now", Callback = function()
+  action("Evaluated: " .. evaluateEvent())
+end})
+MainSection:AddButton({Title = "Capture remote", Content = "Performs one action, then logs the remote used", Callback = function()
+  captureActive = true
+  action("Capture armed")
+end})
+
+FarmSection:AddToggle({Title = "Auto shoot", Content = "Repeats shots using the hold timing", Default = false, Callback = function(v) Config.AutoShoot = v end})
+FarmSection:AddToggle({Title = "Auto collect", Content = "Collects animals automatically", Default = false, Callback = function(v) Config.AutoCollect = v end})
+FarmSection:AddToggle({Title = "Auto train", Content = "Repeats bench press reps", Default = false, Callback = function(v) Config.AutoTrain = v end})
+FarmSection:AddToggle({Title = "Auto buy bow", Content = "Opens the shop and buys upgrades", Default = false, Callback = function(v) Config.AutoBuyBow = v end})
+TuneSection:AddSlider({Title = "Shoot delay", Content = "Seconds between shots", Increment = 0.05, Min = 0.1, Max = 3, Default = 0.35, Callback = function(v) Config.ShootDelay = v end})
+TuneSection:AddSlider({Title = "Shoot hold", Content = "Seconds holding the draw", Increment = 0.02, Min = 0.05, Max = 1.5, Default = 0.18, Callback = function(v) Config.ShootHold = v end})
+
+EventSection:AddToggle({Title = "Event evaluation", Content = "Updates the Frostfall recommendation", Default = true, Callback = function(v) Config.EventEval = v end})
+EventSection:AddToggle({Title = "Event notifications", Content = "Notifies when the recommendation changes", Default = true, Callback = function(v) Config.NotifyEvent = v end})
+EventSection:AddToggle({Title = "Auto event", Content = "Claims rewards, uses World Shot and shoots Ice Craters", Default = false, Callback = function(v) Config.AutoEvent = v end})
+EventSection:AddSlider({Title = "Event delay", Content = "Seconds between event checks", Increment = 1, Min = 1, Max = 30, Default = 5, Callback = function(v) Config.EventDelay = v end})
+ActionSection:AddButton({Title = "Run event actions", Content = "One Frostfall cycle now", Callback = function()
+  local done, note = eventOnce()
+  action("Event " .. (done and note or note))
+end})
+
+status("Ready", "Shoot Arrows For Animals loaded with Frostfall evaluation.")
+action("Module loaded")
+pcall(evaluateEvent)
+pcall(function()
+  Speed_Library:SetNotification({Title = "Meci Hub", Description = "Shoot Arrows For Animals", Content = "Frostfall evaluation loaded.", Time = 4})
+end)
+
+task.spawn(function()
+  while true do
+    task.wait(Config.ShootDelay)
+    if Config.AutoShoot then pcall(shootOnce) end
+  end
+end)
+task.spawn(function()
+  while true do
+    task.wait(0.7)
+    if Config.AutoCollect then pcall(collectOnce) end
+  end
+end)
+task.spawn(function()
+  while true do
+    task.wait(1.2)
+    if Config.AutoTrain then pcall(trainOnce) end
+  end
+end)
+task.spawn(function()
+  while true do
+    task.wait(5)
+    if Config.AutoBuyBow then pcall(buyBowOnce) end
+  end
+end)
+task.spawn(function()
+  while true do
+    task.wait(Config.EventDelay)
+    if Config.EventEval then pcall(evaluateEvent) end
+    if Config.AutoEvent then pcall(eventOnce) end
+  end
 end)

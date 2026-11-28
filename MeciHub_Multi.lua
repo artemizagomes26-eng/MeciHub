@@ -19,6 +19,10 @@ local Registry = {
     Name = "Hike For Eggs",
     Url = "https://raw.githubusercontent.com/artemizagomes26-eng/MeciHub/refs/heads/main/HikeForEggs.lua",
   },
+  [128749725449995] = {
+    Name = "Shoot Arrows For Animals",
+    Url = "https://raw.githubusercontent.com/artemizagomes26-eng/MeciHub/refs/heads/main/ShootArrowsForAnimals.lua",
+  },
 }
 
 G.MeciHubMultiModules = Registry

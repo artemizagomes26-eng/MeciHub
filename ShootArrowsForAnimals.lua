@@ -515,6 +515,12 @@ function Speed_Library:CreateWindow(Config)
     Position = UDim2.new(0, TextLabel.TextBounds.X + 15, 0, 0)
   }, Top)
 
+  task.defer(function()
+    local width = TextLabel.TextBounds.X
+    TextLabel1.Position = UDim2.new(0, width + 18, 0, 0)
+    TextLabel1.Size = UDim2.new(1, -(width + 112), 1, 0)
+  end)
+
   Custom:Create("UIStroke", {
     Color = Custom.ColorRGB,
     Thickness = 0.4
@@ -2256,6 +2262,8 @@ local Config = {
   ShootHold = 0.18,
   AutoCollect = false,
   AutoTrain = false,
+  Auto2xTrain = false,
+  TrainBoostDelay = 60,
   AutoBuyBow = false,
   AutoEvent = false,
   EventEval = true,
@@ -2265,14 +2273,14 @@ local Config = {
 local RemoteCache = {}
 local capturedRemote = nil
 local captureActive = false
-local lastShoot, lastCollect, lastTrain, lastBow, lastEvent = 0, 0, 0, 0, 0
+local lastShoot, lastCollect, lastTrain, lastBoost, lastBow, lastEvent = 0, 0, 0, 0, 0, 0
 local lastEvaluation = ""
 local CLICK_TOUCH_SLOT = 2
 local CODES = {"ARROWS", "UPDATE", "YOUTUBE", "TIKTOK", "DISCORD", "FAVOS", "COMMUNITY"}
 
 local Window = Speed_Library:CreateWindow({
   Title = "Meci Hub",
-  Description = "Shoot Arrows For Animals",
+  Description = "Shoot Arrows",
   ["Tab Width"] = 120,
   SizeUi = UDim2.fromOffset(550, 340),
 })
@@ -2336,6 +2344,15 @@ local function positionOf(inst)
   if part then return part.Position end
   if inst and inst:IsA("Model") then return inst:GetPivot().Position end
   return nil
+end
+
+local function teleportNear(position, lookAt, offset)
+  local root = rootPart()
+  if not root or not position then return false end
+  offset = offset or Vector3.new(0, 2, 0)
+  return pcall(function()
+    root.CFrame = CFrame.new(position + offset, lookAt or position)
+  end)
 end
 
 local function textOf(inst)
@@ -2470,6 +2487,24 @@ local function nearestPrompt(words)
   return best, bestDistance
 end
 
+local function inShootArea()
+  if findButton({"SHOOT", "FIRE", "DRAW", "ARROW"}) then return true end
+  local prompt = nearestPrompt({"SHOOT", "FIRE", "DRAW", "ARROW", "BOW", "RANGE"})
+  if prompt then return true end
+  local root = rootPart()
+  if not root then return false end
+  for _, inst in ipairs(workspace:GetDescendants()) do
+    if inst:IsA("BasePart") or inst:IsA("Model") then
+      local name = string.upper(inst.Name)
+      if string.find(name, "SHOOT") or string.find(name, "RANGE") or string.find(name, "LANE") then
+        local pos = positionOf(inst)
+        if pos and (root.Position - pos).Magnitude < 35 then return true end
+      end
+    end
+  end
+  return false
+end
+
 local function parseNumber(value)
   local text = tostring(value or "")
   local lower = string.lower(text)
@@ -2522,6 +2557,16 @@ local function virtualHold(point, hold)
   return pressed
 end
 
+local function clickGui(button)
+  if not button then return false end
+  if press(button) then return true end
+  local ok, x, y = pcall(function()
+    return button.AbsolutePosition.X + button.AbsoluteSize.X / 2, button.AbsolutePosition.Y + button.AbsoluteSize.Y / 2
+  end)
+  if ok then virtualHold(Vector2.new(x, y), 0.02) end
+  return ok
+end
+
 local function findCrater()
   local cam = workspace.CurrentCamera
   if not cam then return nil end
@@ -2544,7 +2589,27 @@ local function findCrater()
   return best
 end
 
+local function findTrainingSpot()
+  local root = rootPart()
+  if not root then return nil end
+  local best, bestDistance = nil, math.huge
+  for _, inst in ipairs(workspace:GetDescendants()) do
+    if inst:IsA("BasePart") or inst:IsA("Model") then
+      local name = string.upper(inst.Name)
+      if string.find(name, "BENCH") or string.find(name, "TRAIN") or string.find(name, "PRESS") or string.find(name, "LIFT") or string.find(name, "GYM") then
+        local pos = positionOf(inst)
+        if pos then
+          local distance = (root.Position - pos).Magnitude
+          if distance < bestDistance then best, bestDistance = pos, distance end
+        end
+      end
+    end
+  end
+  return best
+end
+
 local function shootOnce()
+  if not inShootArea() then return false, "not in shooting area" end
   if os.clock() - lastShoot < Config.ShootDelay then return false, "cooldown" end
   lastShoot = os.clock()
   local crater = findCrater()
@@ -2553,7 +2618,7 @@ local function shootOnce()
     return true, "ice crater"
   end
   local button = findButton({"SHOOT", "FIRE", "DRAW", "ARROW"})
-  if button and press(button) then return true, "button" end
+  if button and clickGui(button) then return true, "button" end
   virtualHold(nil, Config.ShootHold)
   return true, "screen"
 end
@@ -2570,19 +2635,44 @@ end
 local function trainOnce()
   if os.clock() - lastTrain < 1 then return false, "cooldown" end
   lastTrain = os.clock()
+  local spot = findTrainingSpot()
+  if spot then teleportNear(spot, spot, Vector3.new(0, 2, 0)) end
   local prompt = nearestPrompt({"BENCH", "TRAIN", "PRESS E", "PULL", "LIFT"})
-  if prompt and firePrompt(prompt) then return true, "bench" end
-  if clickButton({"TRAIN", "START", "PULL"}) then return true, "button" end
+  if prompt and firePrompt(prompt) then return true, spot and "bench teleport" or "bench" end
+  local button = findButton({"TRAIN", "START", "PULL"})
+  if button and clickGui(button) then return true, "button" end
   return false, "no bench"
 end
 
 local function buyBowOnce()
   if os.clock() - lastBow < 5 then return false, "cooldown" end
   lastBow = os.clock()
-  if findButton({"BOW", "UPGRADE"}) or clickButton({"SHOP"}) then
-    if clickButton({"BUY", "PURCHASE", "UPGRADE"}) then return true, "bow" end
-  end
+  local shop = findButton({"SHOP", "STORE"})
+  if shop and clickGui(shop) then task.wait(0.2) end
+  local bow = findButton({"BOW", "UPGRADE"})
+  if bow and clickGui(bow) then return true, "bow" end
+  local buy = findButton({"BUY", "PURCHASE", "NEXT"})
+  if buy and clickGui(buy) then return true, "purchase" end
   return false, "no bow"
+end
+
+local function buyTrainBoostOnce()
+  if os.clock() - lastBoost < Config.TrainBoostDelay then return false, "cooldown" end
+  lastBoost = os.clock()
+  local button = findButton({"2X TRAIN", "2X TRAINING", "TRAINING BOOST", "TRAIN BOOST", "2X XP"})
+  if not button then
+    local shop = findButton({"SHOP", "STORE", "SETTINGS"})
+    if shop and clickGui(shop) then
+      task.wait(0.2)
+      button = findButton({"2X TRAIN", "2X TRAINING", "TRAINING BOOST", "TRAIN BOOST", "2X XP"})
+    end
+  end
+  if button and clickGui(button) then
+    local confirm = findButton({"BUY", "PURCHASE", "CONFIRM", "EQUIP", "ACTIVATE"})
+    if confirm then pcall(function() clickGui(confirm) end) end
+    return true, "2x train"
+  end
+  return false, "no 2x train offer"
 end
 
 local function redeemCodes()
@@ -2655,7 +2745,7 @@ local function eventOnce()
   if clickButton({"CLAIM", "AURORA", "FROST DRAGON"}) then did = true end
   if clickButton({"WORLD SHOT"}) then did = true end
   local crater = findCrater()
-  if crater then
+  if crater and inShootArea() then
     virtualHold(Vector2.new(crater.X, crater.Y), Config.ShootHold)
     did = true
   end
@@ -2696,6 +2786,10 @@ MainSection:AddButton({Title = "Train once", Content = "Starts a bench press rep
   local done, note = trainOnce()
   action("Train " .. (done and note or note))
 end})
+MainSection:AddButton({Title = "Activate 2x train", Content = "Finds and activates the training boost", Callback = function()
+  local done, note = buyTrainBoostOnce()
+  action("2x train " .. (done and note or note))
+end})
 MainSection:AddButton({Title = "Redeem codes", Content = "ARROWS UPDATE YOUTUBE TIKTOK DISCORD FAVOS COMMUNITY", Callback = function()
   local done, note = redeemCodes()
   action("Codes " .. (done and note or note))
@@ -2710,10 +2804,12 @@ end})
 
 FarmSection:AddToggle({Title = "Auto shoot", Content = "Repeats shots using the hold timing", Default = false, Callback = function(v) Config.AutoShoot = v end})
 FarmSection:AddToggle({Title = "Auto collect", Content = "Collects animals automatically", Default = false, Callback = function(v) Config.AutoCollect = v end})
-FarmSection:AddToggle({Title = "Auto train", Content = "Repeats bench press reps", Default = false, Callback = function(v) Config.AutoTrain = v end})
+FarmSection:AddToggle({Title = "Auto train", Content = "Teleports to the bench and repeats reps", Default = false, Callback = function(v) Config.AutoTrain = v end})
+FarmSection:AddToggle({Title = "Auto 2x train", Content = "Activates the 2x training boost when offered", Default = false, Callback = function(v) Config.Auto2xTrain = v end})
 FarmSection:AddToggle({Title = "Auto buy bow", Content = "Opens the shop and buys upgrades", Default = false, Callback = function(v) Config.AutoBuyBow = v end})
 TuneSection:AddSlider({Title = "Shoot delay", Content = "Seconds between shots", Increment = 0.05, Min = 0.1, Max = 3, Default = 0.35, Callback = function(v) Config.ShootDelay = v end})
 TuneSection:AddSlider({Title = "Shoot hold", Content = "Seconds holding the draw", Increment = 0.02, Min = 0.05, Max = 1.5, Default = 0.18, Callback = function(v) Config.ShootHold = v end})
+TuneSection:AddSlider({Title = "2x train delay", Content = "Seconds between boost checks", Increment = 5, Min = 10, Max = 300, Default = 60, Callback = function(v) Config.TrainBoostDelay = v end})
 
 EventSection:AddToggle({Title = "Event evaluation", Content = "Updates the Frostfall recommendation", Default = true, Callback = function(v) Config.EventEval = v end})
 EventSection:AddToggle({Title = "Event notifications", Content = "Notifies when the recommendation changes", Default = true, Callback = function(v) Config.NotifyEvent = v end})
@@ -2753,6 +2849,12 @@ task.spawn(function()
   while true do
     task.wait(5)
     if Config.AutoBuyBow then pcall(buyBowOnce) end
+  end
+end)
+task.spawn(function()
+  while true do
+    task.wait(Config.TrainBoostDelay)
+    if Config.Auto2xTrain then pcall(buyTrainBoostOnce) end
   end
 end)
 task.spawn(function()
